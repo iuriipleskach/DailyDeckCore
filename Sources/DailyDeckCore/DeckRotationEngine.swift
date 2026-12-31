@@ -97,10 +97,10 @@ public enum DeckRotationEngine {
         }
 
         guard let resolvedIndex = matchedIndex else {
-            // Predicate excluded every item in the snapshot; fall back safely without corrupting indices.
+            // Predicate excluded every item in the snapshot; enforce predicate on fallback too.
             let fallbackItem: Item?
             if let matching {
-                fallbackItem = fallback.first(where: matching) ?? fallback.first
+                fallbackItem = fallback.first(where: matching)
             } else {
                 fallbackItem = fallback.first
             }
@@ -119,26 +119,16 @@ public enum DeckRotationEngine {
 
         let item = deck.items[resolvedIndex]
 
-        // Morning spoiler prevention: ephemeral flags are ONLY returned when daysElapsed == 0
-        // AND the cursor still refers to the same generation/item.
-        let resolvedEphemeralFlags: [String: Bool]
-        if let cursor, daysElapsed == 0 {
-            let generationOrItemMatches = cursor.generationId == effectiveSnapshot.generationId
-                || cursor.currentItemId == item.id
-            let targetItemStillMatches: Bool
-            if let cursorItemId = cursor.currentItemId {
-                targetItemStillMatches = cursorItemId == item.id
-            } else {
-                targetItemStillMatches = resolvedIndex == rawIndex
-            }
-            if generationOrItemMatches && targetItemStillMatches {
-                resolvedEphemeralFlags = cursor.ephemeralFlags
-            } else {
-                resolvedEphemeralFlags = [:]
-            }
-        } else {
-            resolvedEphemeralFlags = [:]
-        }
+        // Morning spoiler prevention: ephemeral flags are ONLY returned when daysElapsed == 0,
+        // cursor.anchorDay is on the same civil day (not rolled back), and generation/item match.
+        let resolvedEphemeralFlags = activeEphemeralFlags(
+            cursor: cursor,
+            snapshotGenerationId: effectiveSnapshot.generationId,
+            currentItemId: item.id,
+            daysElapsed: daysElapsed,
+            targetDay: today,
+            didPredicateSkip: resolvedIndex != rawIndex
+        )
 
         let canGoBack: Bool
         let canGoNext: Bool
@@ -192,23 +182,27 @@ public enum DeckRotationEngine {
         let startDay = LocalDay(date: startDate, calendar: calendar)
         var effectiveCursor = cursor
 
-        // If the persisted cursor's anchorDay is in the future by > 1 day (clock rollback),
-        // re-anchor the in-memory timeline cursor to `startDay` so future days don't freeze.
-        if let existing = cursor {
-            let reconciled = reconcile(
-                snapshot: effectiveSnapshot,
-                deck: deck,
-                cursor: existing,
-                today: startDay,
-                calendar: calendar
+        // Run reconciliation unconditionally (even when cursor == nil) so a snapshot generated
+        // with a future clock does not freeze all 14 timeline entries after clock correction.
+        let reconciled = reconcile(
+            snapshot: effectiveSnapshot,
+            deck: deck,
+            cursor: cursor,
+            today: startDay,
+            calendar: calendar
+        )
+        if isClockRollback(from: reconciled.anchorDay, to: startDay) {
+            effectiveCursor = DeckCursorState(
+                generationId: effectiveSnapshot.generationId,
+                baseIndex: reconciled.baseIndex,
+                anchorDay: startDay,
+                currentItemId: deck.items[reconciled.baseIndex].id,
+                recentlySeenIds: cursor?.recentlySeenIds ?? [],
+                ephemeralFlags: [:],
+                persistentFlags: cursor?.persistentFlags ?? [:],
+                recentEphemeralFlags: cursor?.recentEphemeralFlags ?? [:],
+                recentEphemeralFlagOrder: cursor?.recentEphemeralFlagOrder ?? []
             )
-            if isClockRollback(from: reconciled.anchorDay, to: startDay) {
-                var healed = existing
-                healed.generationId = effectiveSnapshot.generationId
-                healed.baseIndex = reconciled.baseIndex
-                healed.anchorDay = startDay
-                effectiveCursor = healed
-            }
         }
 
         var entries: [DeckTimelineEntry<Item>] = []
@@ -279,7 +273,8 @@ public enum DeckRotationEngine {
             cursor: cursor,
             snapshotGenerationId: effectiveSnapshot.generationId,
             currentItemId: currentItem.id,
-            daysElapsed: daysElapsed
+            daysElapsed: daysElapsed,
+            targetDay: today
         )
 
         let nextIndex: Int
@@ -358,7 +353,8 @@ public enum DeckRotationEngine {
             cursor: cursor,
             snapshotGenerationId: effectiveSnapshot.generationId,
             currentItemId: currentItem.id,
-            daysElapsed: daysElapsed
+            daysElapsed: daysElapsed,
+            targetDay: today
         )
 
         let previousIndex: Int
@@ -484,14 +480,22 @@ public enum DeckRotationEngine {
 
     // MARK: - Internal Helpers
 
-    static func resolvedIndex<Item: Codable & Identifiable & Equatable & Sendable>(
+    struct ResolvedPosition {
+        let baseIndex: Int
+        let daysElapsed: Int
+        let currentIndex: Int
+    }
+
+    static func resolvedPosition<Item: Codable & Identifiable & Equatable & Sendable>(
         snapshot: DeckSnapshot<Item>,
         deck: ScopedDeck<Item>,
         cursor: DeckCursorState?,
         at date: Date,
         calendar: Calendar
-    ) -> Int {
-        guard !deck.items.isEmpty else { return 0 }
+    ) -> ResolvedPosition {
+        guard !deck.items.isEmpty else {
+            return ResolvedPosition(baseIndex: 0, daysElapsed: 0, currentIndex: 0)
+        }
         let today = LocalDay(date: date, calendar: calendar)
         let reconciled = reconcile(
             snapshot: snapshot,
@@ -501,7 +505,12 @@ public enum DeckRotationEngine {
             calendar: calendar
         )
         let daysElapsed = effectiveDaysElapsed(from: reconciled.anchorDay, to: today)
-        return positiveModulo(reconciled.baseIndex + daysElapsed, deck.items.count)
+        let currentIndex = positiveModulo(reconciled.baseIndex + daysElapsed, deck.items.count)
+        return ResolvedPosition(
+            baseIndex: reconciled.baseIndex,
+            daysElapsed: daysElapsed,
+            currentIndex: currentIndex
+        )
     }
 
     private struct ReconciledCursor {
@@ -566,13 +575,26 @@ public enum DeckRotationEngine {
         cursor: DeckCursorState?,
         snapshotGenerationId: String,
         currentItemId: String,
-        daysElapsed: Int
+        daysElapsed: Int,
+        targetDay: LocalDay,
+        didPredicateSkip: Bool = false
     ) -> [String: Bool] {
-        guard let cursor, daysElapsed == 0 else { return [:] }
-        if cursor.generationId == snapshotGenerationId || cursor.currentItemId == currentItemId {
-            if let cursorItemId = cursor.currentItemId, cursorItemId != currentItemId {
-                return [:]
-            }
+        guard let cursor,
+              daysElapsed == 0,
+              effectiveDaysElapsed(from: cursor.anchorDay, to: targetDay) == 0,
+              !isClockRollback(from: cursor.anchorDay, to: targetDay)
+        else {
+            return [:]
+        }
+        let generationOrItemMatches = cursor.generationId == snapshotGenerationId
+            || cursor.currentItemId == currentItemId
+        let targetItemStillMatches: Bool
+        if let cursorItemId = cursor.currentItemId {
+            targetItemStillMatches = cursorItemId == currentItemId
+        } else {
+            targetItemStillMatches = !didPredicateSkip
+        }
+        if generationOrItemMatches && targetItemStillMatches {
             return cursor.ephemeralFlags
         }
         return [:]
@@ -636,7 +658,8 @@ public enum DeckRotationEngine {
             cursor: cursor,
             snapshotGenerationId: effectiveSnapshot.generationId,
             currentItemId: currentItem.id,
-            daysElapsed: daysElapsed
+            daysElapsed: daysElapsed,
+            targetDay: today
         )
         update(&flags)
 
@@ -678,7 +701,7 @@ public enum DeckRotationEngine {
                 from: cursor,
                 generationId: cursor?.generationId ?? "",
                 baseIndex: cursor?.baseIndex ?? 0,
-                anchorDay: today,
+                anchorDay: cursor?.anchorDay ?? today,
                 currentItemId: cursor?.currentItemId
             )
             updated.persistentFlags = pFlags
@@ -700,7 +723,8 @@ public enum DeckRotationEngine {
             cursor: cursor,
             snapshotGenerationId: effectiveSnapshot.generationId,
             currentItemId: currentItem.id,
-            daysElapsed: daysElapsed
+            daysElapsed: daysElapsed,
+            targetDay: today
         )
 
         var updated = baseCursor(

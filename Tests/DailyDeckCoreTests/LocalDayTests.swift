@@ -113,6 +113,29 @@ struct LocalDayTests {
         }
     }
 
+    @Test("Extreme out-of-range years throw DecodingError instead of trapping")
+    func extremeYearsThrowDecodingError() {
+        let maxIntObject = Data(#"{"year":9223372036854775807,"month":1,"day":1}"#.utf8)
+        #expect(throws: DecodingError.self) {
+            _ = try JSONDecoder().decode(LocalDay.self, from: maxIntObject)
+        }
+
+        let aboveBoundObject = Data(#"{"year":1000000,"month":1,"day":1}"#.utf8)
+        #expect(throws: DecodingError.self) {
+            _ = try JSONDecoder().decode(LocalDay.self, from: aboveBoundObject)
+        }
+
+        let belowBoundString = Data("\"-1000000-01-01\"".utf8)
+        #expect(throws: DecodingError.self) {
+            _ = try JSONDecoder().decode(LocalDay.self, from: belowBoundString)
+        }
+
+        let extremePositiveString = Data("\"9999999999-01-01\"".utf8)
+        #expect(throws: DecodingError.self) {
+            _ = try JSONDecoder().decode(LocalDay.self, from: extremePositiveString)
+        }
+    }
+
     @Test("Comparable ordering matches chronological order")
     func comparableOrdering() {
         let d1 = LocalDay(year: 2025, month: 12, day: 31)

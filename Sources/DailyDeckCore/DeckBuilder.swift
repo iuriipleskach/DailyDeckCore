@@ -71,9 +71,9 @@ public enum DeckBuilder {
         }
 
         let previousDeck = previousSnapshot?.deck(for: scope)
-        let previousCurrentIndex: Int?
+        let previousPosition: DeckRotationEngine.ResolvedPosition?
         if let previousSnapshot, let previousDeck, !previousDeck.items.isEmpty {
-            previousCurrentIndex = DeckRotationEngine.resolvedIndex(
+            previousPosition = DeckRotationEngine.resolvedPosition(
                 snapshot: previousSnapshot,
                 deck: previousDeck,
                 cursor: previousCursor,
@@ -81,15 +81,23 @@ public enum DeckBuilder {
                 calendar: calendar
             )
         } else {
-            previousCurrentIndex = nil
+            previousPosition = nil
         }
 
-        // Merge explicit recentlySeenIds with passive-read history [0..<previousCurrentIndex]
-        // so passive daily readers do not get previously shown cards reshuffled to Day 1.
+        // Merge explicit recentlySeenIds with history prior to baseIndex plus passively viewed slots
+        // (handling modulo wraparound cleanly) so passive daily readers don't get repeats on Day 1.
         var effectiveRecentlySeen = Set(previousCursor?.recentlySeenIds ?? [])
-        if let previousDeck, let currentIndex = previousCurrentIndex, currentIndex > 0 {
-            for item in previousDeck.items[0..<currentIndex] {
-                effectiveRecentlySeen.insert(item.id)
+        if let previousDeck, let position = previousPosition {
+            let count = previousDeck.items.count
+            if position.baseIndex > 0 {
+                for item in previousDeck.items[0..<position.baseIndex] {
+                    effectiveRecentlySeen.insert(item.id)
+                }
+            }
+            let passiveCount = min(position.daysElapsed, count)
+            for offset in 0..<passiveCount {
+                let idx = (position.baseIndex + offset) % count
+                effectiveRecentlySeen.insert(previousDeck.items[idx].id)
             }
         }
 
@@ -98,23 +106,35 @@ public enum DeckBuilder {
         // Pin the currently displayed item if it still refreshes and remains valid.
         var pinnedItem: Item?
         if let previousDeck,
-           let currentIndex = previousCurrentIndex,
-           previousDeck.items.indices.contains(currentIndex)
+           let position = previousPosition,
+           previousDeck.items.indices.contains(position.currentIndex)
         {
-            let rawCurrent = previousDeck.items[currentIndex]
+            let rawCurrent = previousDeck.items[position.currentIndex]
             if let refreshed = refreshItem(rawCurrent), isStillValid(refreshed) {
                 pinnedItem = refreshed
                 usedDedupKeys.insert(dedupKey(refreshed))
             }
         }
 
-        // Preserve up to `maxHistory` valid, refreshed, deduplicated items prior to the pinned item.
+        // Preserve up to `maxHistory` valid, refreshed, deduplicated items chronologically prior
+        // to the pinned item (accounting for modulo wraparound when baseIndex + daysElapsed >= count).
         let historyBudget = max(0, min(maxHistory, maxCount - (pinnedItem != nil ? 1 : 0)))
         var history: [Item] = []
-        if historyBudget > 0, let previousDeck, let currentIndex = previousCurrentIndex, currentIndex > 0 {
+        if historyBudget > 0, let previousDeck, let position = previousPosition {
+            let count = previousDeck.items.count
+            let rawHistoryCandidates: [Item]
+            if position.baseIndex + position.daysElapsed < count {
+                rawHistoryCandidates = position.currentIndex > 0
+                    ? Array(previousDeck.items[0..<position.currentIndex])
+                    : []
+            } else {
+                rawHistoryCandidates = Array(previousDeck.items[(position.currentIndex + 1)..<count])
+                    + Array(previousDeck.items[0..<position.currentIndex])
+            }
+
             let pinnedKey = pinnedItem.map(dedupKey)
             var historyKeys = Set<String>()
-            for raw in previousDeck.items[0..<currentIndex] {
+            for raw in rawHistoryCandidates {
                 guard let refreshed = refreshItem(raw), isStillValid(refreshed) else { continue }
                 let key = dedupKey(refreshed)
                 if key == pinnedKey { continue }
@@ -201,9 +221,14 @@ public enum DeckBuilder {
     /// Reconciles an in-flight deck rebuild against a cursor that changed concurrently
     /// (for example, the user tapped Next/Previous in a widget while the host app ran async DB work).
     ///
-    /// If `postBuildCursor?.currentItemId` differs from `preBuildCursor?.currentItemId` and that item
-    /// is still valid (either already present in `deck.items` or returned by `refreshItem`), promotes it
-    /// to `startIndex` so the host app's atomic snapshot write never reverts the user's tap.
+    /// Preserves clean history/upcoming layout:
+    /// - If the stepped item is already in history/pinned (`existingIndex <= clampedStartIndex`),
+    ///   updates `startIndex` directly.
+    /// - If the stepped item is in upcoming (`existingIndex > clampedStartIndex`), promotes it to
+    ///   `clampedStartIndex + 1` so the previously pinned item stays in history and remaining upcoming
+    ///   items stay ahead (avoiding tail traps).
+    /// - If the stepped item is not in `deck.items` and `refreshItem` yields a valid item, inserts it
+    ///   at `clampedStartIndex` on a backward step or `clampedStartIndex + 1` on a forward step.
     public static func reconcileConcurrentStep<Item: Codable & Identifiable & Equatable & Sendable>(
         deck: ScopedDeck<Item>,
         preBuildCursor: DeckCursorState?,
@@ -211,8 +236,11 @@ public enum DeckBuilder {
         refreshItem: (String) -> Item? = { _ in nil },
         isStillValid: (Item) -> Bool = { _ in true }
     ) -> ScopedDeck<Item> {
-        guard let steppedId = postBuildCursor?.currentItemId,
+        guard let postBuildCursor,
+              let steppedId = postBuildCursor.currentItemId,
               steppedId != preBuildCursor?.currentItemId
+                || postBuildCursor.anchorDay != preBuildCursor?.anchorDay
+                || postBuildCursor.baseIndex != preBuildCursor?.baseIndex
         else {
             return deck
         }
@@ -221,15 +249,39 @@ public enum DeckBuilder {
             guard isStillValid(deck.items[existingIndex]) else {
                 return deck
             }
-            return ScopedDeck(startIndex: existingIndex, items: deck.items)
+            let anchor = deck.clampedStartIndex
+            if existingIndex <= anchor {
+                return ScopedDeck(startIndex: existingIndex, items: deck.items)
+            }
+            var updatedItems = deck.items
+            let promoted = updatedItems.remove(at: existingIndex)
+            let targetIndex = anchor + 1
+            updatedItems.insert(promoted, at: targetIndex)
+            return ScopedDeck(startIndex: targetIndex, items: updatedItems)
         }
 
         guard let refreshed = refreshItem(steppedId), isStillValid(refreshed) else {
             return deck
         }
 
+        if deck.items.isEmpty {
+            return ScopedDeck(startIndex: 0, items: [refreshed])
+        }
+
+        let isBackwardStep: Bool
+        if let pre = preBuildCursor {
+            if postBuildCursor.anchorDay == pre.anchorDay {
+                isBackwardStep = postBuildCursor.baseIndex < pre.baseIndex
+            } else {
+                isBackwardStep = steppedId == pre.currentItemId
+            }
+        } else {
+            isBackwardStep = false
+        }
+
         var updatedItems = deck.items
-        let insertionIndex = deck.clampedStartIndex
+        let anchor = deck.clampedStartIndex
+        let insertionIndex = isBackwardStep ? anchor : anchor + 1
         updatedItems.insert(refreshed, at: insertionIndex)
         return ScopedDeck(startIndex: insertionIndex, items: updatedItems)
     }

@@ -71,6 +71,22 @@ struct DeckRotationEngineTests {
         #expect(healed?.anchorDay == rollbackDay)
         #expect(healed?.baseIndex == 3)
         #expect(healed?.currentItemId == "c-3")
+
+        // Passive cursor == nil with future-dated snapshot.generatedAt (> 1 day ahead):
+        // buildTimeline heals the rollback unconditionally so future entries advance instead of freezing.
+        let futureSnapshot = DeckSnapshot(
+            generationId: "gen-future-clock",
+            generatedAt: makeDate(year: 2026, month: 6, day: 20),
+            decks: ["default": ScopedDeck(startIndex: 1, items: cards)]
+        )
+        let passiveRollbackTimeline = DeckRotationEngine.buildTimeline(
+            snapshot: futureSnapshot,
+            cursor: nil,
+            from: rollbackStart,
+            daysAhead: 5,
+            calendar: cal
+        )
+        #expect(passiveRollbackTimeline.map(\.item.id) == ["c-1", "c-2", "c-3", "c-4", "c-5"])
     }
 
     @Test("Linear vs circular step modes control boundaries and canGoBack/canGoNext")
@@ -192,6 +208,24 @@ struct DeckRotationEngineTests {
         #expect(sameDayGen3DiffItem?.item.id == "x")
         #expect(sameDayGen3DiffItem?.ephemeralFlags.isEmpty == true)
         #expect(sameDayGen3DiffItem?.persistentFlags["compact"] == true)
+
+        // Next-day rebuild pinning the SAME item ("a") at startIndex MUST NOT leak Day 1's ephemeralFlags!
+        let snapDay2SameItem = DeckSnapshot(
+            generationId: "gen-4",
+            generatedAt: day2,
+            decks: ["default": ScopedDeck(startIndex: 0, items: [TestCard(id: "a")])]
+        )
+        let nextDaySameItem = DeckRotationEngine.resolvedEntry(snapshot: snapDay2SameItem, cursor: cursor, at: day2, calendar: cal)
+        #expect(nextDaySameItem?.item.id == "a")
+        #expect(nextDaySameItem?.ephemeralFlags.isEmpty == true)
+        #expect(nextDaySameItem?.persistentFlags["compact"] == true)
+
+        // Clock rollback on cursor (> 1 day ahead) MUST NOT leak ephemeralFlags either
+        let dayMinus5 = makeDate(year: 2026, month: 5, day: 25, hour: 10)
+        let rollbackEntry = DeckRotationEngine.resolvedEntry(snapshot: snap1, cursor: cursor, at: dayMinus5, calendar: cal)
+        #expect(rollbackEntry?.item.id == "a")
+        #expect(rollbackEntry?.ephemeralFlags.isEmpty == true)
+        #expect(rollbackEntry?.persistentFlags["compact"] == true)
     }
 
     @Test("stepPrevious restores prior card's revealed flag and enforces FIFO bounds on caches")
@@ -285,6 +319,28 @@ struct DeckRotationEngineTests {
         #expect(fallbackEntry?.item == safeFallback)
         #expect(fallbackEntry?.canGoBack == false)
         #expect(fallbackEntry?.canGoNext == false)
+
+        // Content safety invariant: when NO snapshot OR fallback items match predicate, return nil (never bypass predicate!)
+        let unsafeFallback = TestCard(id: "fallback-unsafe", isSafeForLockScreen: false)
+        let rejectedWithSnapshot = DeckRotationEngine.resolvedEntry(
+            snapshot: allUnsafe,
+            cursor: nil,
+            at: now,
+            calendar: cal,
+            matching: { $0.isSafeForLockScreen },
+            fallback: [unsafeFallback]
+        )
+        #expect(rejectedWithSnapshot == nil)
+
+        let rejectedColdStart = DeckRotationEngine.resolvedEntry(
+            snapshot: nil,
+            cursor: nil,
+            at: now,
+            calendar: cal,
+            matching: { $0.isSafeForLockScreen },
+            fallback: [unsafeFallback]
+        )
+        #expect(rejectedColdStart == nil)
     }
 
     @Test("Cold start with nil snapshot uses fallback array seamlessly for rendering, stepping, and timeline")
@@ -383,27 +439,47 @@ struct DeckRotationEngineTests {
         #expect(nextRefresh == timeline[1].date)
     }
 
-    @Test("togglePersistentFlag works across snapshots and even on cold start with empty snapshot")
+    @Test("togglePersistentFlag works on cold start and preserves existing cursor anchorDay/metadata when snapshot is nil")
     func togglePersistentFlagBehavior() {
         let cal = makeCalendar(timeZoneIdentifier: "UTC")
-        let now = makeDate(year: 2026, month: 6, day: 1, hour: 10)
+        let day1 = LocalDay(year: 2026, month: 6, day: 1)
+        let day5Date = makeDate(year: 2026, month: 6, day: 5, hour: 10)
 
         let toggledOn = DeckRotationEngine.togglePersistentFlag(
             "showTranslation",
             snapshot: nil as DeckSnapshot<TestCard>?,
             cursor: nil,
-            now: now,
+            now: day5Date,
             calendar: cal
         )
         #expect(toggledOn.persistentFlags["showTranslation"] == true)
+        #expect(toggledOn.anchorDay == LocalDay(year: 2026, month: 6, day: 5))
 
-        let toggledOff = DeckRotationEngine.togglePersistentFlag(
-            "showTranslation",
+        // With an existing cursor from Day 1 and a transiently nil snapshot on Day 5,
+        // mutating persistent flags MUST preserve anchorDay, generationId, baseIndex, currentItemId, and ephemeralFlags.
+        let existingCursor = DeckCursorState(
+            generationId: "gen-1",
+            baseIndex: 4,
+            anchorDay: day1,
+            currentItemId: "card-4",
+            recentlySeenIds: ["card-0", "card-1"],
+            ephemeralFlags: ["revealed": true],
+            persistentFlags: ["compact": false]
+        )
+        let updated = DeckRotationEngine.setPersistentFlag(
+            "compact",
+            value: true,
             snapshot: nil as DeckSnapshot<TestCard>?,
-            cursor: toggledOn,
-            now: now,
+            cursor: existingCursor,
+            now: day5Date,
             calendar: cal
         )
-        #expect(toggledOff.persistentFlags["showTranslation"] == false)
+        #expect(updated.persistentFlags["compact"] == true)
+        #expect(updated.anchorDay == day1)
+        #expect(updated.generationId == "gen-1")
+        #expect(updated.baseIndex == 4)
+        #expect(updated.currentItemId == "card-4")
+        #expect(updated.ephemeralFlags == ["revealed": true])
+        #expect(updated.recentlySeenIds == ["card-0", "card-1"])
     }
 }

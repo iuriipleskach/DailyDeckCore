@@ -101,7 +101,10 @@ public struct LocalDay: Codable, Equatable, Hashable, Comparable, CustomStringCo
     }
 
     private static func isValidCivilDate(year: Int, month: Int, day: Int) -> Bool {
-        guard (1...12).contains(month), (1...31).contains(day) else {
+        guard (-999_999...999_999).contains(year),
+              (1...12).contains(month),
+              (1...31).contains(day)
+        else {
             return false
         }
         let roundTrip = civilFromDays(daysFromCivil(year: year, month: month, day: day))

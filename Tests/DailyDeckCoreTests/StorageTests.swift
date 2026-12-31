@@ -120,15 +120,68 @@ struct StorageTests {
 
         try store.clear()
         #expect(store.load() == nil)
+
+        // Calling clear() again on a missing file succeeds cleanly without throwing
+        try store.clear()
     }
 
-    @Test("DeckCursorStore sanitizes scopes, persists atomically, and supports mutate/clear")
+    @Test("DeckFileStore.load returns nil when schemaVersion mismatches currentSchemaVersion")
+    func deckFileStoreSchemaVersionValidation() throws {
+        let container = try makeTempContainer()
+        defer { try? FileManager.default.removeItem(at: container.directoryURL) }
+
+        let store = DeckFileStore<TestCard>(container: container)
+        let futureSnapshot = DeckSnapshot(
+            schemaVersion: DeckSnapshot<TestCard>.currentSchemaVersion + 1,
+            generationId: "gen-future",
+            generatedAt: makeDate(year: 2026, month: 5, day: 1),
+            decks: ["default": ScopedDeck(startIndex: 0, items: [TestCard(id: "a")])]
+        )
+        try store.save(futureSnapshot)
+        #expect(store.load() == nil)
+    }
+
+    @Test("DeckCursorStore sanitizes scopes collision-free, APFS case-safe, and bounded, and supports mutate/clear")
     func deckCursorStorePersistenceAndSanitization() throws {
+        // Verbatim lowercase ASCII [a-z0-9_-] <= 64 scalars
         #expect(DeckCursorStore.sanitizeScope("default") == "default")
-        #expect(DeckCursorStore.sanitizeScope("work_deck-01") == "work_deck-01")
-        #expect(DeckCursorStore.sanitizeScope("../etc/passwd") == "etcpasswd")
-        #expect(DeckCursorStore.sanitizeScope("///   🎉") == "default")
-        #expect(DeckCursorStore.sanitizeScope("") == "default")
+        #expect(DeckCursorStore.sanitizeScope("smart_mix-01") == "smart_mix-01")
+        let exact64 = String(repeating: "a", count: 64)
+        #expect(DeckCursorStore.sanitizeScope(exact64) == exact64)
+
+        // APFS case-insensitivity safety: "Work" != "work"
+        let lowerWork = DeckCursorStore.sanitizeScope("work")
+        let upperWork = DeckCursorStore.sanitizeScope("Work")
+        #expect(lowerWork == "work")
+        #expect(upperWork != lowerWork)
+        #expect(upperWork.hasPrefix("work_"))
+        #expect(upperWork.count == 4 + 1 + 16)
+
+        // Punctuation isolation: "a/b" != "a:b" != "ab"
+        let slash = DeckCursorStore.sanitizeScope("a/b")
+        let colon = DeckCursorStore.sanitizeScope("a:b")
+        #expect(slash != colon)
+        #expect(slash != "ab")
+        #expect(slash.hasPrefix("ab_"))
+        #expect(colon.hasPrefix("ab_"))
+
+        // Non-ASCII & empty scope isolation: "日本語" != "한국어" != "" != "scope"
+        let ja = DeckCursorStore.sanitizeScope("日本語")
+        let ko = DeckCursorStore.sanitizeScope("한국어")
+        let empty = DeckCursorStore.sanitizeScope("")
+        #expect(ja.hasPrefix("scope_"))
+        #expect(ko.hasPrefix("scope_"))
+        #expect(empty.hasPrefix("scope_"))
+        #expect(Set([ja, ko, empty, DeckCursorStore.sanitizeScope("scope")]).count == 4)
+
+        // Long scope (> 64 scalars) bounded to 48 + 1 + 16 = 65 chars
+        let longA = String(repeating: "a", count: 80) + "1"
+        let longB = String(repeating: "a", count: 80) + "2"
+        let sanLongA = DeckCursorStore.sanitizeScope(longA)
+        let sanLongB = DeckCursorStore.sanitizeScope(longB)
+        #expect(sanLongA.count == 65)
+        #expect(sanLongB.count == 65)
+        #expect(sanLongA != sanLongB)
 
         let nilStore = DeckCursorStore(container: nil)
         #expect(nilStore.load(scope: "default") == nil)
@@ -151,8 +204,9 @@ struct StorageTests {
         )
 
         try cursorStore.save(initial, scope: "work/deck:1")
-        #expect(cursorStore.fileURL(for: "work/deck:1")?.lastPathComponent == "daily_deck_cursor_workdeck1.json")
         #expect(cursorStore.load(scope: "work/deck:1") == initial)
+        // Distinct punctuation scope does NOT collide on disk
+        #expect(cursorStore.load(scope: "work:deck/1") == nil)
 
         let mutated = try cursorStore.mutate(scope: "work/deck:1") { existing in
             var copy = existing!
@@ -163,24 +217,27 @@ struct StorageTests {
         #expect(mutated?.baseIndex == 3)
         #expect(cursorStore.load(scope: "work/deck:1")?.currentItemId == "card-3")
 
-        // Returning nil from mutate clears the cursor file
+        // Returning nil from mutate clears the cursor file; repeating clear succeeds without error
         let cleared = try cursorStore.mutate(scope: "work/deck:1") { _ in nil }
         #expect(cleared == nil)
         #expect(cursorStore.load(scope: "work/deck:1") == nil)
+        try cursorStore.clear(scope: "work/deck:1")
     }
 
-    @Test("DeckCursorStore serializes concurrent mutate calls without lost updates")
-    func deckCursorStoreConcurrentMutations() async throws {
+    @Test("Two distinct DeckCursorStore instances serialize concurrent mutations on the same file")
+    func deckCursorStoreCrossInstanceConcurrentMutations() async throws {
         let container = try makeTempContainer()
         defer { try? FileManager.default.removeItem(at: container.directoryURL) }
 
-        let cursorStore = DeckCursorStore(container: container)
+        let storeA = DeckCursorStore(container: container)
+        let storeB = DeckCursorStore(container: container)
         let day = LocalDay(year: 2026, month: 6, day: 1)
 
         try await withThrowingTaskGroup(of: Void.self) { group in
-            for i in 0..<25 {
+            for i in 0..<40 {
+                let targetStore = (i % 2 == 0) ? storeA : storeB
                 group.addTask {
-                    try cursorStore.mutate(scope: "concurrent") { existing in
+                    try targetStore.mutate(scope: "shared_scope") { existing in
                         var state = existing ?? DeckCursorState(
                             generationId: "gen-1",
                             baseIndex: 0,
@@ -195,8 +252,8 @@ struct StorageTests {
             try await group.waitForAll()
         }
 
-        let finalState = cursorStore.load(scope: "concurrent")
-        #expect(finalState?.baseIndex == 25)
-        #expect(finalState?.recentlySeenIds.count == 25)
+        let finalState = DeckCursorStore(container: container).load(scope: "shared_scope")
+        #expect(finalState?.baseIndex == 40)
+        #expect(finalState?.recentlySeenIds.count == 40)
     }
 }
